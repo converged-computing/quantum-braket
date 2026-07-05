@@ -34,7 +34,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-COLORS = {"default": "#D55E00", "fluence": "#0072B2"}
+# turquoise for fluence, dark lavender for the default scheduler (matches the
+# 4-group and selection figures)
+COLORS = {"default": "#7c6ca8", "fluence": "#1f8a76"}
 
 # Backend classification: simulators have no real queue (controlled lower bound);
 # real QPUs do. Names follow the resource graph (sv1/tn1/dm1 are AWS Braket
@@ -212,18 +214,24 @@ def _cross_panel(ax, rows, fixed_w, scheds, show_legend):
     backends.sort(key=lambda b: (0 if is_simulator(b) else 1, b))
 
     sub_w = 0.8 / max(len(scheds), 1)
+    rng = np.random.default_rng(0)
     for bi, b in enumerate(backends):
         for si, s in enumerate(scheds):
             v = data[b][s]
             if not v:
                 continue
             xc = bi + (si - (len(scheds) - 1) / 2) * sub_w
-            m, sd = ms(v)
-            ax.bar(xc, m, width=sub_w * 0.9, yerr=sd, capsize=5, color=COLORS[s],
-                   alpha=0.85, error_kw=dict(ecolor="black", lw=1.2),
-                   label=s if (bi == 0 and show_legend) else None)
-            ax.text(xc, m + sd, f"{m:.0f}", ha="center", va="bottom",
-                    fontsize=8, fontweight="bold")
+            med = st.median(v)
+            # median bar (robust to the rare multi-hour-queue outlier)
+            ax.bar(xc, med, width=sub_w * 0.9, color=COLORS[s], alpha=0.75,
+                   label=s if (bi == 0 and show_legend) else None, zorder=2)
+            # every repeat as a point, so a real outlier shows as one observation
+            # rather than inflating a mean and a giant error bar
+            jit = rng.uniform(-sub_w * 0.22, sub_w * 0.22, size=len(v))
+            ax.scatter(xc + jit, v, s=20, color=COLORS[s], edgecolor="black",
+                       linewidth=0.5, zorder=4)
+            ax.text(xc, med, f"{med:.0f}", ha="center", va="bottom",
+                    fontsize=8, fontweight="bold", zorder=5)
     # QPU wait per ARM, slashed, in the SAME left-to-right order as the bars
     # (SCHED_ORDER). On simulators the two values match (~2s), confirming both
     # arms saw the same service time; on real QPUs they differ, exposing the
@@ -234,7 +242,17 @@ def _cross_panel(ax, rows, fixed_w, scheds, show_legend):
         labels.append(f"{b}\n(QPU {'/'.join(per_arm)}s)")
     ax.set_xticks(range(len(backends)))
     ax.set_xticklabels(labels, fontsize=7.5, rotation=20, ha="right")
-    ax.set_ylim(bottom=0)
+    # Log scale ONLY when the data spans a large dynamic range (e.g. a rare
+    # multi-hour-queue outlier dwarfs the medians). On panels without such an
+    # outlier, log would visually compress real fluence-vs-default gaps, so keep
+    # them linear.
+    allv = [v for b in backends for s in scheds for v in data[b][s]]
+    use_log = bool(allv) and max(allv) > 1000
+    if use_log:
+        ax.set_yscale("log")
+        ax.set_ylim(bottom=1)
+    else:
+        ax.set_ylim(bottom=0)
     ax.grid(axis="y", alpha=0.3)
     ax.set_title(f"{fixed_w} workers", fontsize=11, fontweight="bold")
     if show_legend:
@@ -261,7 +279,7 @@ def plot_cross(rows, out, title, fixed_w):
     # Width: each panel needs room for its bars; scale by backends-per-panel and
     # panel count so the figure fills horizontal space rather than leaving the
     # panels narrow (e.g. simulators-only with 3 backends shouldn't be squeezed).
-    panel_w = max(3.2, 1.1 * n_back + 1.5)
+    panel_w = max(2.6, 0.82 * n_back + 1.1)
     fig, axes = plt.subplots(
         1, n_panels, figsize=(panel_w * n_panels, 5.2),
         squeeze=False, sharey=False)
@@ -273,24 +291,20 @@ def plot_cross(rows, out, title, fixed_w):
                                             show_legend=(i == n_panels - 1))
         nmins.append(nmin); nmaxs.append(nmax); all_notes += notes
         if i == 0:
-            axes[i].set_ylabel("mean consumer idle (s)")
+            axes[i].set_ylabel("consumer idle (s)")
 
     # Report multi-run bars (so averaging across repeats is visible, not hidden).
     for note in all_notes:
         print(f"  note: {note}", file=sys.stderr)
 
-    nmin, nmax = (min(nmins) if nmins else 0), (max(nmaxs) if nmaxs else 0)
-    nrep_txt = f"n={nmin}" if nmin == nmax else f"n={nmin}-{nmax}"
-    fig.text(0.5, 0.005,
-             f"{nrep_txt} run(s)/bar . backends ordered by QPU service/queue time "
-             f"(simulators ~2s = controlled lower bound; real-QPU waits are single, "
-             f"uncontrolled observations) . benefit grows with QPU time and worker count",
-             ha="center", fontsize=8, style="italic")
-    fig.suptitle(title or "Worker idle across backends: fluence vs default",
+    fig.suptitle(title or "Consumer idle across backends: fluence vs default",
                  fontsize=13, fontweight="bold")
-    fig.tight_layout(rect=[0, 0.04, 1, 0.96])
-    fig.savefig(out, dpi=150, bbox_inches="tight")
-    print(f"wrote {out}")
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    for ext in ("png", "svg"):
+        p = os.path.splitext(out)[0] + "." + ext
+        fig.savefig(p, dpi=150, bbox_inches="tight")
+        print(f"wrote {p}")
+    plt.close(fig)
 
 
 def main():
@@ -352,7 +366,7 @@ def main():
             if title is None:
                 pretty = {"all": "all backends", "simulators": "simulators only",
                           "real": "real QPUs only"}[tag]
-                title = f"Worker idle ({pretty}): fluence vs default"
+                title = f"Consumer idle ({pretty}): fluence vs default"
             name = (os.path.splitext(os.path.basename(paths[0]))[0]
                     + f"-cross-{tag}.png")
             plot_cross(sub_rows, out_path(name), title, args.workers)
